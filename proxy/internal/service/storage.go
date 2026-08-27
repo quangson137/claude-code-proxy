@@ -11,6 +11,8 @@ type StorageService interface {
 	ClearRequests() (int, error)
 	UpdateRequestWithGrading(requestID string, grade *model.PromptGrade) error
 	UpdateRequestWithResponse(request *model.RequestLog) error
+	UpdateRequestRouting(requestID, originalModel, routedModel string) error
+	UpdateRequestProvider(requestID, provider string) error
 	EnsureDirectoryExists() error
 	GetRequestByShortID(shortID string) (*model.RequestLog, string, error)
 	GetConfig() *config.StorageConfig

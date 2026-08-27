@@ -38,8 +38,8 @@ type providerPattern struct {
 // Order matters - first match wins.
 var providerPatterns = []providerPattern{
 	{"gpt-", "openai"},
-	{"o1", "openai"},  // o1, o1-mini, o1-pro
-	{"o3", "openai"},  // o3, o3-mini, o3-pro
+	{"o1", "openai"}, // o1, o1-mini, o1-pro
+	{"o3", "openai"}, // o3, o3-mini, o3-pro
 	{"claude-", "anthropic"},
 }
 
@@ -210,6 +210,11 @@ func (r *ModelRouter) DetermineRoute(req *model.AnthropicRequest) (*RoutingDecis
 	}
 
 	return decision, nil
+}
+
+// Provider returns a configured provider by name, or nil when it is unknown.
+func (r *ModelRouter) Provider(name string) provider.Provider {
+	return r.providers[name]
 }
 
 func (r *ModelRouter) hashString(s string) string {

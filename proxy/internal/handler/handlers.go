@@ -64,8 +64,15 @@ func (h *Handler) Messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	requestID := generateRequestID()
 	startTime := time.Now()
+
+	// The tracing middleware already stored this request. Reuse its record so
+	// the routing decision and the parsed response land on the same row.
+	traceState := getTraceState(r)
+	requestID := generateRequestID()
+	if traceState != nil {
+		requestID = traceState.RequestID
+	}
 
 	// Use model router to determine provider and route the request
 	decision, err := h.modelRouter.DetermineRoute(&req)
@@ -81,6 +88,8 @@ func (h *Handler) Messages(w http.ResponseWriter, r *http.Request) {
 		Timestamp:     time.Now().Format(time.RFC3339),
 		Method:        r.Method,
 		Endpoint:      r.URL.Path,
+		Query:         r.URL.RawQuery,
+		Provider:      decision.Provider.Name(),
 		Headers:       SanitizeHeaders(r.Header),
 		Body:          req,
 		Model:         decision.OriginalModel,
@@ -90,7 +99,14 @@ func (h *Handler) Messages(w http.ResponseWriter, r *http.Request) {
 		ContentType:   r.Header.Get("Content-Type"),
 	}
 
-	if _, err := h.storageService.SaveRequest(requestLog); err != nil {
+	if traceState != nil {
+		if err := h.storageService.UpdateRequestRouting(requestID, decision.OriginalModel, decision.TargetModel); err != nil {
+			log.Printf("❌ Error saving routing decision: %v", err)
+		}
+		if err := h.storageService.UpdateRequestProvider(requestID, decision.Provider.Name()); err != nil {
+			log.Printf("❌ Error saving provider: %v", err)
+		}
+	} else if _, err := h.storageService.SaveRequest(requestLog); err != nil {
 		log.Printf("❌ Error saving request: %v", err)
 	}
 
@@ -120,6 +136,12 @@ func (h *Handler) Messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+
+	// From here on this handler owns the response record: it parses the SSE
+	// stream into a structured body, which is richer than a raw capture.
+	if traceState != nil {
+		traceState.ResponseHandled = true
+	}
 
 	if req.Stream {
 		h.handleStreamingResponse(w, resp, requestLog, startTime)
@@ -235,10 +257,6 @@ func (h *Handler) DeleteRequests(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSONResponse(w, response)
-}
-
-func (h *Handler) NotFound(w http.ResponseWriter, r *http.Request) {
-	writeErrorResponse(w, "Not found", http.StatusNotFound)
 }
 
 func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Response, requestLog *model.RequestLog, startTime time.Time) {
@@ -486,6 +504,15 @@ func generateRequestID() string {
 	bytes := make([]byte, 8)
 	rand.Read(bytes)
 	return hex.EncodeToString(bytes)
+}
+
+// getTraceState returns the trace record the middleware opened for this
+// request, or nil when the request is not being traced.
+func getTraceState(r *http.Request) *model.TraceState {
+	if state, ok := r.Context().Value(model.TraceKey).(*model.TraceState); ok {
+		return state
+	}
+	return nil
 }
 
 func getBodyBytes(r *http.Request) []byte {

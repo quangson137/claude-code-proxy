@@ -57,6 +57,18 @@ func main() {
 
 	r.Use(middleware.Logging)
 
+	// Trace everything that flows through the proxy. Registered after Logging
+	// so the buffered request body is already on the context.
+	traceMiddleware := passthroughMiddleware(middleware.Logging)
+	if cfg.Tracing.Enabled {
+		tracer := middleware.NewTracer(storageService, logger, cfg.Tracing.MaxBodyBytes, cfg.Tracing.SkipPaths)
+		r.Use(tracer.Middleware)
+		traceMiddleware = passthroughMiddleware(middleware.Logging, tracer.Middleware)
+		logger.Println("🧾 Request tracing enabled - every proxied request is stored")
+	} else {
+		logger.Println("⚠️  Request tracing is disabled (tracing.enabled=false)")
+	}
+
 	r.HandleFunc("/v1/chat/completions", h.ChatCompletions).Methods("POST")
 	r.HandleFunc("/v1/messages", h.Messages).Methods("POST")
 	r.HandleFunc("/v1/models", h.Models).Methods("GET")
@@ -70,7 +82,14 @@ func main() {
 	r.HandleFunc("/api/conversations/{id}", h.GetConversationByID).Methods("GET")
 	r.HandleFunc("/api/conversations/project", h.GetConversationsByProject).Methods("GET")
 
-	r.NotFoundHandler = http.HandlerFunc(h.NotFound)
+	// Anything the proxy does not interpret itself (count_tokens, batches,
+	// files, OAuth, ...) is forwarded upstream instead of being rejected, so
+	// no Claude Code traffic bypasses the trace.
+	r.PathPrefix("/v1/").HandlerFunc(h.Passthrough)
+
+	// mux does not run r.Use middlewares on these handlers, so wrap them.
+	r.NotFoundHandler = traceMiddleware(http.HandlerFunc(h.Passthrough))
+	r.MethodNotAllowedHandler = traceMiddleware(http.HandlerFunc(h.Passthrough))
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Server.Port,
@@ -109,4 +128,16 @@ func main() {
 	}
 
 	logger.Println("✅ Server exited")
+}
+
+// passthroughMiddleware composes the middlewares mux applies to matched routes
+// so the catch-all handlers behave the same way.
+func passthroughMiddleware(middlewares ...mux.MiddlewareFunc) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		handler := next
+		for i := len(middlewares) - 1; i >= 0; i-- {
+			handler = middlewares[i](handler)
+		}
+		return handler
+	}
 }

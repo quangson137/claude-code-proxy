@@ -15,6 +15,7 @@ type Config struct {
 	Providers ProvidersConfig `yaml:"providers"`
 	Storage   StorageConfig   `yaml:"storage"`
 	Subagents SubagentsConfig `yaml:"subagents"`
+	Tracing   TracingConfig   `yaml:"tracing"`
 	Anthropic AnthropicConfig
 }
 
@@ -60,6 +61,19 @@ type StorageConfig struct {
 	DBPath      string `yaml:"db_path"`
 }
 
+// TracingConfig controls persistence of the traffic flowing through the proxy.
+type TracingConfig struct {
+	// Enabled turns request/response tracing on (default: true).
+	Enabled bool `yaml:"enabled"`
+
+	// MaxBodyBytes caps how much of a single body is stored (default: 5 MiB).
+	MaxBodyBytes int `yaml:"max_body_bytes"`
+
+	// SkipPaths lists extra path prefixes that should not be traced. The
+	// proxy's own dashboard endpoints are always skipped.
+	SkipPaths []string `yaml:"skip_paths"`
+}
+
 type SubagentsConfig struct {
 	Enable   bool              `yaml:"enable"`
 	Mappings map[string]string `yaml:"mappings"`
@@ -102,6 +116,10 @@ func Load() (*Config, error) {
 		Subagents: SubagentsConfig{
 			Enable:   false,
 			Mappings: make(map[string]string),
+		},
+		Tracing: TracingConfig{
+			Enabled:      true,
+			MaxBodyBytes: 5 << 20,
 		},
 	}
 
@@ -158,6 +176,16 @@ func Load() (*Config, error) {
 	// Override storage settings
 	if envPath := os.Getenv("DB_PATH"); envPath != "" {
 		cfg.Storage.DBPath = envPath
+	}
+
+	// Override tracing settings
+	if envEnabled := os.Getenv("TRACING_ENABLED"); envEnabled != "" {
+		if enabled, err := strconv.ParseBool(envEnabled); err == nil {
+			cfg.Tracing.Enabled = enabled
+		}
+	}
+	if envMaxBody := os.Getenv("TRACE_MAX_BODY_BYTES"); envMaxBody != "" {
+		cfg.Tracing.MaxBodyBytes = getInt("TRACE_MAX_BODY_BYTES", cfg.Tracing.MaxBodyBytes)
 	}
 
 	// Sync legacy Anthropic config

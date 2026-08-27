@@ -46,6 +46,21 @@ storage:
   # Directory for storing request files (if needed in future)
   # requests_dir: "./requests"
 
+# Tracing configuration
+# Every request that flows through the proxy is stored (request + response),
+# not just /v1/messages. Endpoints the proxy serves itself (the dashboard, its
+# own /api/* history endpoints and /health) are never traced.
+tracing:
+  # Store request/response traces (default: true)
+  enabled: true
+
+  # Maximum bytes kept per body; anything longer is truncated (default: 5 MiB)
+  max_body_bytes: 5242880
+
+  # Extra path prefixes to exclude from tracing
+  # skip_paths:
+  #   - /v1/models
+
 # Subagent Configuration (Optional)
 # Enable this feature if you want to route specific Claude Code agents to different LLM providers
 # For subagent setup instructions, see: https://docs.anthropic.com/en/docs/claude-code/sub-agents
@@ -85,6 +100,10 @@ subagents:
 #
 # Storage:
 #   DB_PATH                  - Database file path
+#
+# Tracing:
+#   TRACING_ENABLED          - Enable/disable request tracing (true/false)
+#   TRACE_MAX_BODY_BYTES     - Maximum stored body size in bytes
 #
 # Subagents:
 #   SUBAGENT_MAPPINGS        - Comma-separated subagent:model pairs

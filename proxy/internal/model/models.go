@@ -9,6 +9,22 @@ type ContextKey string
 
 const BodyBytesKey ContextKey = "bodyBytes"
 
+// TraceKey holds the *TraceState of the request currently being traced.
+const TraceKey ContextKey = "trace"
+
+// TraceState is carried on the request context so that the tracing middleware
+// and the handlers agree on a single stored record per request.
+type TraceState struct {
+	// RequestID is the id of the record the tracing middleware already stored
+	// for this request. Handlers must reuse it instead of generating their own.
+	RequestID string
+
+	// ResponseHandled is set by handlers that persist their own, richer
+	// response record (the /v1/messages SSE parser does). While it is set the
+	// tracing middleware neither buffers nor stores the response body.
+	ResponseHandled bool
+}
+
 type PromptGrade struct {
 	Score            int                      `json:"score"`
 	MaxScore         int                      `json:"maxScore"`
@@ -29,6 +45,8 @@ type RequestLog struct {
 	Timestamp     string              `json:"timestamp"`
 	Method        string              `json:"method"`
 	Endpoint      string              `json:"endpoint"`
+	Query         string              `json:"query,omitempty"`
+	Provider      string              `json:"provider,omitempty"`
 	Headers       map[string][]string `json:"headers"`
 	Body          interface{}         `json:"body"`
 	Model         string              `json:"model,omitempty"`

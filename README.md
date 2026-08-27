@@ -15,6 +15,7 @@ Claude Code Proxy serves three main purposes:
 ## Features
 
 - **Transparent Proxy**: Routes Claude Code requests through the monitor without disruption
+- **Full Traffic Tracing**: Every request that reaches the proxy is stored with its response - not just `/v1/messages`
 - **Agent Routing (Optional)**: Map specific Claude Code agents to different LLM models
 - **Request Monitoring**: SQLite-based logging of all API interactions
 - **Live Dashboard**: Real-time visualization of requests and responses
@@ -237,12 +238,43 @@ subagents:
 ```
 Use case: Different specialists for different tasks, optimizing for speed/cost/quality.
 
+### Tracing Configuration
+
+Tracing is on by default and needs no configuration. Every request that reaches the
+proxy is written to SQLite before it is forwarded (so in-flight calls are already
+visible in the dashboard) and completed with the response when it comes back.
+
+```yaml
+# config.yaml
+tracing:
+  enabled: true            # set to false to stop storing traffic
+  max_body_bytes: 5242880  # bodies larger than this are truncated in the trace
+  skip_paths:              # optional extra paths to leave out of the trace
+    - /v1/models
+```
+
+What is covered:
+
+- `POST /v1/messages` - stored with the routing decision and a parsed response
+  (streaming responses are stored both as raw SSE chunks and as assembled text/usage)
+- Any other upstream endpoint Claude Code calls (`/v1/messages/count_tokens`,
+  `/v1/messages/batches`, `/v1/files`, OAuth endpoints, ...) - forwarded to the
+  configured provider and stored as a raw request/response pair
+- Failed and non-200 responses, including requests the proxy itself rejects
+
+What is **not** stored: the proxy's own dashboard endpoints (`/`, `/ui`, `/health`,
+`/api/requests`, `/api/conversations`), so the UI polling itself does not fill the
+database. Credential headers (`x-api-key`, `authorization`, `cookie`, ...) are
+replaced by a SHA256 digest before anything is written.
+
 ### Environment Variables
 
 Override config via environment:
 - `PORT` - Server port
 - `OPENAI_API_KEY` - OpenAI API key
 - `DB_PATH` - Database path
+- `TRACING_ENABLED` - Enable/disable request tracing (default: `true`)
+- `TRACE_MAX_BODY_BYTES` - Maximum stored body size in bytes (default: `5242880`)
 - `SUBAGENT_MAPPINGS` - Comma-separated mappings (e.g., `"code-reviewer:gpt-4o,data-analyst:o3"`)
 
 ### Docker Environment Variables
@@ -260,6 +292,8 @@ All environment variables can be configured when running the Docker container:
 | `ANTHROPIC_VERSION` | `2023-06-01` | Anthropic API version |
 | `ANTHROPIC_MAX_RETRIES` | `3` | Maximum retry attempts |
 | `DB_PATH` | `/app/data/requests.db` | SQLite database path |
+| `TRACING_ENABLED` | `true` | Store every proxied request/response |
+| `TRACE_MAX_BODY_BYTES` | `5242880` | Maximum stored body size (bytes) |
 
 Example with custom configuration:
 ```bash
@@ -292,7 +326,10 @@ claude-code-proxy/
 ## Features in Detail
 
 ### Request Monitoring
-- All API requests logged to SQLite database
+- Every request through the proxy logged to SQLite database, endpoint by endpoint
+- Request stored before forwarding, response appended on completion
+- Method, path, query string, headers (credentials redacted), body, upstream provider,
+  status code and latency captured per request
 - Searchable request history
 - Request/response body inspection
 - Conversation threading

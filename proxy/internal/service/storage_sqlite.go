@@ -12,6 +12,11 @@ import (
 	"github.com/seifghazi/claude-code-monitor/internal/model"
 )
 
+// requestColumns is the column list shared by every request SELECT, kept in the
+// order scanRequest expects.
+const requestColumns = `id, timestamp, method, endpoint, query, provider, headers, body, model,
+		user_agent, content_type, prompt_grade, response, original_model, routed_model`
+
 type sqliteStorageService struct {
 	db     *sql.DB
 	config *config.StorageConfig
@@ -30,6 +35,10 @@ func NewSQLiteStorageService(cfg *config.StorageConfig) (StorageService, error) 
 
 	if err := service.createTables(); err != nil {
 		return nil, fmt.Errorf("failed to create tables: %w", err)
+	}
+
+	if err := service.migrate(); err != nil {
+		return nil, fmt.Errorf("failed to migrate database: %w", err)
 	}
 
 	return service, nil
@@ -51,6 +60,8 @@ func (s *sqliteStorageService) createTables() error {
 		model TEXT,
 		original_model TEXT,
 		routed_model TEXT,
+		query TEXT,
+		provider TEXT,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 
@@ -61,6 +72,52 @@ func (s *sqliteStorageService) createTables() error {
 
 	_, err := s.db.Exec(schema)
 	return err
+}
+
+// migrate adds columns introduced after a database was first created, so an
+// existing requests.db keeps working.
+func (s *sqliteStorageService) migrate() error {
+	rows, err := s.db.Query("PRAGMA table_info(requests)")
+	if err != nil {
+		return fmt.Errorf("failed to inspect requests table: %w", err)
+	}
+	defer rows.Close()
+
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			columnType string
+			notNull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &dflt, &pk); err != nil {
+			return fmt.Errorf("failed to read requests table info: %w", err)
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, column := range []struct {
+		name string
+		ddl  string
+	}{
+		{"query", "ALTER TABLE requests ADD COLUMN query TEXT"},
+		{"provider", "ALTER TABLE requests ADD COLUMN provider TEXT"},
+	} {
+		if existing[column.name] {
+			continue
+		}
+		if _, err := s.db.Exec(column.ddl); err != nil {
+			return fmt.Errorf("failed to add column %s: %w", column.name, err)
+		}
+	}
+
+	return nil
 }
 
 func (s *sqliteStorageService) SaveRequest(request *model.RequestLog) (string, error) {
@@ -75,8 +132,8 @@ func (s *sqliteStorageService) SaveRequest(request *model.RequestLog) (string, e
 	}
 
 	query := `
-		INSERT INTO requests (id, timestamp, method, endpoint, headers, body, user_agent, content_type, model, original_model, routed_model)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO requests (id, timestamp, method, endpoint, query, provider, headers, body, user_agent, content_type, model, original_model, routed_model)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 
 	_, err = s.db.Exec(query,
@@ -84,6 +141,8 @@ func (s *sqliteStorageService) SaveRequest(request *model.RequestLog) (string, e
 		request.Timestamp,
 		request.Method,
 		request.Endpoint,
+		request.Query,
+		request.Provider,
 		string(headersJSON),
 		string(bodyJSON),
 		request.UserAgent,
@@ -100,6 +159,75 @@ func (s *sqliteStorageService) SaveRequest(request *model.RequestLog) (string, e
 	return request.RequestID, nil
 }
 
+// rowScanner is satisfied by both *sql.Row and *sql.Rows.
+type rowScanner interface {
+	Scan(dest ...interface{}) error
+}
+
+// scanRequest reads one row selected with requestColumns.
+func scanRequest(scanner rowScanner) (*model.RequestLog, error) {
+	var req model.RequestLog
+	var headersJSON, bodyJSON string
+	var queryStr, provider, userAgent, contentType, modelName sql.NullString
+	var originalModel, routedModel sql.NullString
+	var promptGradeJSON, responseJSON sql.NullString
+
+	err := scanner.Scan(
+		&req.RequestID,
+		&req.Timestamp,
+		&req.Method,
+		&req.Endpoint,
+		&queryStr,
+		&provider,
+		&headersJSON,
+		&bodyJSON,
+		&modelName,
+		&userAgent,
+		&contentType,
+		&promptGradeJSON,
+		&responseJSON,
+		&originalModel,
+		&routedModel,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Query = queryStr.String
+	req.Provider = provider.String
+	req.Model = modelName.String
+	req.UserAgent = userAgent.String
+	req.ContentType = contentType.String
+	req.OriginalModel = originalModel.String
+	req.RoutedModel = routedModel.String
+
+	if err := json.Unmarshal([]byte(headersJSON), &req.Headers); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal headers: %w", err)
+	}
+
+	var body interface{}
+	if err := json.Unmarshal([]byte(bodyJSON), &body); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal body: %w", err)
+	}
+	req.Body = body
+
+	if promptGradeJSON.Valid {
+		var grade model.PromptGrade
+		if err := json.Unmarshal([]byte(promptGradeJSON.String), &grade); err == nil {
+			req.PromptGrade = &grade
+		}
+	}
+
+	if responseJSON.Valid {
+		var resp model.ResponseLog
+		if err := json.Unmarshal([]byte(responseJSON.String), &resp); err == nil {
+			req.Response = &resp
+		}
+	}
+
+	return &req, nil
+}
+
 func (s *sqliteStorageService) GetRequests(page, limit int) ([]model.RequestLog, int, error) {
 	// Get total count
 	var total int
@@ -111,7 +239,7 @@ func (s *sqliteStorageService) GetRequests(page, limit int) ([]model.RequestLog,
 	// Get paginated results
 	offset := (page - 1) * limit
 	query := `
-		SELECT id, timestamp, method, endpoint, headers, body, model, user_agent, content_type, prompt_grade, response, original_model, routed_model
+		SELECT ` + requestColumns + `
 		FROM requests
 		ORDER BY timestamp DESC
 		LIMIT ? OFFSET ?
@@ -125,58 +253,12 @@ func (s *sqliteStorageService) GetRequests(page, limit int) ([]model.RequestLog,
 
 	var requests []model.RequestLog
 	for rows.Next() {
-		var req model.RequestLog
-		var headersJSON, bodyJSON string
-		var promptGradeJSON, responseJSON sql.NullString
-
-		err := rows.Scan(
-			&req.RequestID,
-			&req.Timestamp,
-			&req.Method,
-			&req.Endpoint,
-			&headersJSON,
-			&bodyJSON,
-			&req.Model,
-			&req.UserAgent,
-			&req.ContentType,
-			&promptGradeJSON,
-			&responseJSON,
-			&req.OriginalModel,
-			&req.RoutedModel,
-		)
+		req, err := scanRequest(rows)
 		if err != nil {
 			// Error scanning row - skip
 			continue
 		}
-
-		// Unmarshal JSON fields
-		if err := json.Unmarshal([]byte(headersJSON), &req.Headers); err != nil {
-			// Error unmarshaling headers
-			continue
-		}
-
-		var body interface{}
-		if err := json.Unmarshal([]byte(bodyJSON), &body); err != nil {
-			// Error unmarshaling body
-			continue
-		}
-		req.Body = body
-
-		if promptGradeJSON.Valid {
-			var grade model.PromptGrade
-			if err := json.Unmarshal([]byte(promptGradeJSON.String), &grade); err == nil {
-				req.PromptGrade = &grade
-			}
-		}
-
-		if responseJSON.Valid {
-			var resp model.ResponseLog
-			if err := json.Unmarshal([]byte(responseJSON.String), &resp); err == nil {
-				req.Response = &resp
-			}
-		}
-
-		requests = append(requests, req)
+		requests = append(requests, *req)
 	}
 
 	return requests, total, nil
@@ -226,6 +308,26 @@ func (s *sqliteStorageService) UpdateRequestWithResponse(request *model.RequestL
 	return nil
 }
 
+// UpdateRequestRouting records the routing decision on an already traced request.
+func (s *sqliteStorageService) UpdateRequestRouting(requestID, originalModel, routedModel string) error {
+	query := "UPDATE requests SET model = ?, original_model = ?, routed_model = ? WHERE id = ?"
+	if _, err := s.db.Exec(query, originalModel, originalModel, routedModel, requestID); err != nil {
+		return fmt.Errorf("failed to update request routing: %w", err)
+	}
+
+	return nil
+}
+
+// UpdateRequestProvider records which upstream provider served a traced request.
+func (s *sqliteStorageService) UpdateRequestProvider(requestID, provider string) error {
+	query := "UPDATE requests SET provider = ? WHERE id = ?"
+	if _, err := s.db.Exec(query, provider, requestID); err != nil {
+		return fmt.Errorf("failed to update request provider: %w", err)
+	}
+
+	return nil
+}
+
 func (s *sqliteStorageService) EnsureDirectoryExists() error {
 	// No directory needed for SQLite
 	return nil
@@ -233,33 +335,14 @@ func (s *sqliteStorageService) EnsureDirectoryExists() error {
 
 func (s *sqliteStorageService) GetRequestByShortID(shortID string) (*model.RequestLog, string, error) {
 	query := `
-		SELECT id, timestamp, method, endpoint, headers, body, model, user_agent, content_type, prompt_grade, response, original_model, routed_model
+		SELECT ` + requestColumns + `
 		FROM requests
 		WHERE id LIKE ?
 		ORDER BY timestamp DESC
 		LIMIT 1
 	`
 
-	var req model.RequestLog
-	var headersJSON, bodyJSON string
-	var promptGradeJSON, responseJSON sql.NullString
-
-	err := s.db.QueryRow(query, "%"+shortID).Scan(
-		&req.RequestID,
-		&req.Timestamp,
-		&req.Method,
-		&req.Endpoint,
-		&headersJSON,
-		&bodyJSON,
-		&req.Model,
-		&req.UserAgent,
-		&req.ContentType,
-		&promptGradeJSON,
-		&responseJSON,
-		&req.OriginalModel,
-		&req.RoutedModel,
-	)
-
+	req, err := scanRequest(s.db.QueryRow(query, "%"+shortID))
 	if err == sql.ErrNoRows {
 		return nil, "", fmt.Errorf("request with ID %s not found", shortID)
 	}
@@ -267,32 +350,7 @@ func (s *sqliteStorageService) GetRequestByShortID(shortID string) (*model.Reque
 		return nil, "", fmt.Errorf("failed to query request: %w", err)
 	}
 
-	// Unmarshal JSON fields
-	if err := json.Unmarshal([]byte(headersJSON), &req.Headers); err != nil {
-		return nil, "", fmt.Errorf("failed to unmarshal headers: %w", err)
-	}
-
-	var body interface{}
-	if err := json.Unmarshal([]byte(bodyJSON), &body); err != nil {
-		return nil, "", fmt.Errorf("failed to unmarshal body: %w", err)
-	}
-	req.Body = body
-
-	if promptGradeJSON.Valid {
-		var grade model.PromptGrade
-		if err := json.Unmarshal([]byte(promptGradeJSON.String), &grade); err == nil {
-			req.PromptGrade = &grade
-		}
-	}
-
-	if responseJSON.Valid {
-		var resp model.ResponseLog
-		if err := json.Unmarshal([]byte(responseJSON.String), &resp); err == nil {
-			req.Response = &resp
-		}
-	}
-
-	return &req, req.RequestID, nil
+	return req, req.RequestID, nil
 }
 
 func (s *sqliteStorageService) GetConfig() *config.StorageConfig {
@@ -301,7 +359,7 @@ func (s *sqliteStorageService) GetConfig() *config.StorageConfig {
 
 func (s *sqliteStorageService) GetAllRequests(modelFilter string) ([]*model.RequestLog, error) {
 	query := `
-		SELECT id, timestamp, method, endpoint, headers, body, model, user_agent, content_type, prompt_grade, response, original_model, routed_model
+		SELECT ` + requestColumns + `
 		FROM requests
 	`
 	args := []interface{}{}
@@ -322,58 +380,12 @@ func (s *sqliteStorageService) GetAllRequests(modelFilter string) ([]*model.Requ
 
 	var requests []*model.RequestLog
 	for rows.Next() {
-		var req model.RequestLog
-		var headersJSON, bodyJSON string
-		var promptGradeJSON, responseJSON sql.NullString
-
-		err := rows.Scan(
-			&req.RequestID,
-			&req.Timestamp,
-			&req.Method,
-			&req.Endpoint,
-			&headersJSON,
-			&bodyJSON,
-			&req.Model,
-			&req.UserAgent,
-			&req.ContentType,
-			&promptGradeJSON,
-			&responseJSON,
-			&req.OriginalModel,
-			&req.RoutedModel,
-		)
+		req, err := scanRequest(rows)
 		if err != nil {
 			// Error scanning row - skip
 			continue
 		}
-
-		// Unmarshal JSON fields
-		if err := json.Unmarshal([]byte(headersJSON), &req.Headers); err != nil {
-			// Error unmarshaling headers
-			continue
-		}
-
-		var body interface{}
-		if err := json.Unmarshal([]byte(bodyJSON), &body); err != nil {
-			// Error unmarshaling body
-			continue
-		}
-		req.Body = body
-
-		if promptGradeJSON.Valid {
-			var grade model.PromptGrade
-			if err := json.Unmarshal([]byte(promptGradeJSON.String), &grade); err == nil {
-				req.PromptGrade = &grade
-			}
-		}
-
-		if responseJSON.Valid {
-			var resp model.ResponseLog
-			if err := json.Unmarshal([]byte(responseJSON.String), &resp); err == nil {
-				req.Response = &resp
-			}
-		}
-
-		requests = append(requests, &req)
+		requests = append(requests, req)
 	}
 
 	return requests, nil
