@@ -61,6 +61,20 @@ func (rw *responseWriter) WriteHeader(code int) {
 	rw.ResponseWriter.WriteHeader(code)
 }
 
+// Flush keeps the wrapper transparent for streaming responses. Without it the
+// type assertion to http.Flusher fails further down the chain and SSE events
+// sit in net/http's 4KB buffer instead of reaching the client.
+func (rw *responseWriter) Flush() {
+	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// Unwrap exposes the underlying writer to http.ResponseController.
+func (rw *responseWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}
+
 // ANSI color codes
 const (
 	colorReset  = "\033[0m"

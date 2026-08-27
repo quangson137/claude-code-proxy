@@ -47,40 +47,32 @@ func (h *Handler) Passthrough(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	for key, values := range resp.Header {
+	copyResponseHeaders(w.Header(), resp.Header)
+
+	w.WriteHeader(resp.StatusCode)
+	streamCopy(w, resp.Body)
+}
+
+// copyResponseHeaders mirrors the upstream response headers onto the client
+// response, dropping the ones that only describe the upstream hop. Keeping them
+// matters for streaming (content-type) and for errors, where request-id,
+// retry-after and the anthropic-ratelimit-* headers tell the client how to react.
+func copyResponseHeaders(dst, src http.Header) {
+	for key, values := range src {
 		if hopByHopHeaders[strings.ToLower(key)] {
 			continue
 		}
 		for _, value := range values {
-			w.Header().Add(key, value)
+			dst.Add(key, value)
 		}
 	}
-
-	w.WriteHeader(resp.StatusCode)
-	streamCopy(w, resp.Body)
 }
 
 // streamCopy relays the upstream body, flushing as it goes so streamed
 // responses reach the client incrementally.
 func streamCopy(w http.ResponseWriter, src io.Reader) {
 	flusher, _ := w.(http.Flusher)
-	buf := make([]byte, 32*1024)
-
-	for {
-		n, readErr := src.Read(buf)
-		if n > 0 {
-			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				return
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		if readErr != nil {
-			if readErr != io.EOF {
-				log.Printf("⚠️ Error relaying upstream response: %v", readErr)
-			}
-			return
-		}
+	if err := relayStream(w, src, flusher, io.Discard); err != nil {
+		log.Printf("⚠️ Error relaying upstream response: %v", err)
 	}
 }

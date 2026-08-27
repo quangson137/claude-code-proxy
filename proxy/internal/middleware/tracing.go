@@ -268,3 +268,8 @@ func (rw *recordingWriter) Flush() {
 		flusher.Flush()
 	}
 }
+
+// Unwrap exposes the underlying writer to http.ResponseController.
+func (rw *recordingWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}

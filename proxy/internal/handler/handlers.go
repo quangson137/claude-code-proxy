@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
@@ -259,12 +258,14 @@ func (h *Handler) DeleteRequests(w http.ResponseWriter, r *http.Request) {
 	writeJSONResponse(w, response)
 }
 
+// handleStreamingResponse relays the upstream SSE stream to the client
+// byte-for-byte and parses a copy of it for the trace record.
+//
+// The relay must stay verbatim. The Anthropic SDK dispatches on the SSE
+// `event:` field, so a stream rebuilt from `data:` lines alone yields no events
+// at all on the client, which then reports "Streaming response ended before any
+// complete data was received" and retries without streaming.
 func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Response, requestLog *model.RequestLog, startTime time.Time) {
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
 	if resp.StatusCode != http.StatusOK {
 		log.Printf("❌ Anthropic API error: %d", resp.StatusCode)
 		errorBytes, _ := io.ReadAll(resp.Body)
@@ -284,114 +285,38 @@ func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Resp
 			log.Printf("❌ Error updating request with error response: %v", err)
 		}
 
+		// Keep the upstream headers: the client needs the real content-type plus
+		// request-id, retry-after and the anthropic-ratelimit-* hints to back off.
+		copyResponseHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		w.Write(errorBytes)
 		return
 	}
 
-	var fullResponseText strings.Builder
-	var toolCalls []model.ContentBlock
-	var streamingChunks []string
-	var finalUsage *model.AnthropicUsage
-	var messageID string
-	var modelName string
-	var stopReason string
-
-	scanner := bufio.NewScanner(resp.Body)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" || !strings.HasPrefix(line, "data:") {
-			continue
-		}
-
-		streamingChunks = append(streamingChunks, line)
-		fmt.Fprintf(w, "%s\n\n", line)
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-
-		jsonData := strings.TrimPrefix(line, "data: ")
-
-		// Parse as generic JSON first to capture usage data
-		var genericEvent map[string]interface{}
-		if err := json.Unmarshal([]byte(jsonData), &genericEvent); err != nil {
-			log.Printf("⚠️ Error unmarshalling streaming event: %v", err)
-			continue
-		}
-
-		// Capture metadata from message_start event
-		if eventType, ok := genericEvent["type"].(string); ok && eventType == "message_start" {
-			if message, ok := genericEvent["message"].(map[string]interface{}); ok {
-				// Capture message metadata
-				if id, ok := message["id"].(string); ok {
-					messageID = id
-				}
-				if model, ok := message["model"].(string); ok {
-					modelName = model
-				}
-				if reason, ok := message["stop_reason"].(string); ok {
-					stopReason = reason
-				}
-			}
-		}
-
-		// Capture usage data from message_delta event
-		if eventType, ok := genericEvent["type"].(string); ok && eventType == "message_delta" {
-			// Usage is at top level for message_delta events
-			if usage, ok := genericEvent["usage"].(map[string]interface{}); ok {
-				// Create finalUsage if it doesn't exist yet
-				if finalUsage == nil {
-					finalUsage = &model.AnthropicUsage{}
-				}
-
-				// Capture all usage fields
-				if inputTokens, ok := usage["input_tokens"].(float64); ok {
-					finalUsage.InputTokens = int(inputTokens)
-				}
-				if outputTokens, ok := usage["output_tokens"].(float64); ok {
-					finalUsage.OutputTokens = int(outputTokens)
-				}
-				if cacheCreation, ok := usage["cache_creation_input_tokens"].(float64); ok {
-					finalUsage.CacheCreationInputTokens = int(cacheCreation)
-				}
-				if cacheRead, ok := usage["cache_read_input_tokens"].(float64); ok {
-					finalUsage.CacheReadInputTokens = int(cacheRead)
-				}
-
-			}
-		}
-
-		// Parse as structured event for content processing
-		var event model.StreamingEvent
-		if err := json.Unmarshal([]byte(jsonData), &event); err != nil {
-			// Skip if structured parsing fails, but we already got the usage data above
-			continue
-		}
-
-		switch event.Type {
-		case "content_block_delta":
-			if event.Delta != nil {
-				if event.Delta.Type == "text_delta" {
-					fullResponseText.WriteString(event.Delta.Text)
-				} else if event.Delta.Type == "input_json_delta" {
-					if event.Index != nil && *event.Index < len(toolCalls) {
-						toolCalls[*event.Index].Input = append(toolCalls[*event.Index].Input, event.Delta.Input...)
-					}
-				}
-			}
-		case "content_block_start":
-			if event.ContentBlock != nil && event.ContentBlock.Type == "tool_use" {
-				toolCalls = append(toolCalls, *event.ContentBlock)
-			}
-		case "message_stop":
-			// End of stream - scanner will exit on its own
-		}
+	copyResponseHeaders(w.Header(), resp.Header)
+	w.Header().Del("Content-Length")
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", "text/event-stream")
 	}
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+	if flusher == nil {
+		log.Printf("⚠️ Response writer does not implement http.Flusher - the stream will be buffered")
+	} else {
+		flusher.Flush() // release the headers before the first event
+	}
+
+	collector := &sseCollector{}
+	relayErr := relayStream(w, resp.Body, flusher, collector)
+	collector.close()
 
 	responseLog := &model.ResponseLog{
 		StatusCode:      resp.StatusCode,
 		Headers:         SanitizeHeaders(resp.Header),
-		StreamingChunks: streamingChunks,
+		StreamingChunks: collector.chunks,
 		ResponseTime:    time.Since(startTime).Milliseconds(),
 		IsStreaming:     true,
 		CompletedAt:     time.Now().Format(time.RFC3339),
@@ -399,26 +324,26 @@ func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Resp
 
 	// Create a structured response body that matches Anthropic's format
 	var contentBlocks []model.AnthropicContentBlock
-	if fullResponseText.Len() > 0 {
+	if collector.text.Len() > 0 {
 		contentBlocks = append(contentBlocks, model.AnthropicContentBlock{
 			Type: "text",
-			Text: fullResponseText.String(),
+			Text: collector.text.String(),
 		})
 	}
 
 	// Create an AnthropicResponse-like structure for consistency
 	responseBody := map[string]interface{}{
 		"content":     contentBlocks,
-		"id":          messageID,
-		"model":       modelName,
+		"id":          collector.messageID,
+		"model":       collector.modelName,
 		"role":        "assistant",
-		"stop_reason": stopReason,
+		"stop_reason": collector.stopReason,
 		"type":        "message",
 	}
 
 	// Add usage data if we captured it
-	if finalUsage != nil {
-		responseBody["usage"] = finalUsage
+	if collector.usage != nil {
+		responseBody["usage"] = collector.usage
 	}
 
 	// Marshal to JSON for storage
@@ -427,7 +352,6 @@ func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Resp
 		log.Printf("❌ Error marshaling streaming response body: %v", err)
 		responseBodyBytes = []byte("{}")
 	}
-
 	responseLog.Body = json.RawMessage(responseBodyBytes)
 
 	requestLog.Response = responseLog
@@ -435,10 +359,173 @@ func (h *Handler) handleStreamingResponse(w http.ResponseWriter, resp *http.Resp
 		log.Printf("❌ Error updating request with streaming response: %v", err)
 	}
 
-	if err := scanner.Err(); err != nil {
-		log.Printf("❌ Streaming error: %v", err)
+	if relayErr != nil {
+		log.Printf("❌ Streaming error: %v", relayErr)
 	} else {
 		log.Println("✅ Streaming response completed")
+	}
+}
+
+// relayStream copies the upstream body to the client, flushing after every read
+// so events reach Claude Code as they are produced, and mirrors the same bytes
+// into the collector that builds the trace record.
+func relayStream(w io.Writer, src io.Reader, flusher http.Flusher, mirror io.Writer) error {
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			if _, err := w.Write(buf[:n]); err != nil {
+				return err
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			mirror.Write(buf[:n])
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return nil
+			}
+			return readErr
+		}
+	}
+}
+
+// sseCollector reassembles the relayed bytes into SSE lines and extracts what
+// the dashboard stores. It never touches the bytes on their way to the client
+// and has no line-length limit, so an oversized event cannot truncate a stream.
+type sseCollector struct {
+	partial bytes.Buffer
+
+	chunks     []string
+	text       strings.Builder
+	toolCalls  []model.ContentBlock
+	usage      *model.AnthropicUsage
+	messageID  string
+	modelName  string
+	stopReason string
+}
+
+func (c *sseCollector) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			c.partial.Write(p)
+			break
+		}
+		c.partial.Write(p[:i])
+		c.consume(c.partial.String())
+		c.partial.Reset()
+		p = p[i+1:]
+	}
+	return n, nil
+}
+
+// close flushes a trailing line that arrived without a newline.
+func (c *sseCollector) close() {
+	if c.partial.Len() > 0 {
+		c.consume(c.partial.String())
+		c.partial.Reset()
+	}
+}
+
+// mergeUsage folds a usage object into the running totals, keeping fields the
+// event does not report. Anthropic splits usage across message_start (input and
+// cache counts) and message_delta (output count).
+func (c *sseCollector) mergeUsage(raw interface{}) {
+	usage, ok := raw.(map[string]interface{})
+	if !ok {
+		return
+	}
+
+	if c.usage == nil {
+		c.usage = &model.AnthropicUsage{}
+	}
+
+	for key, target := range map[string]*int{
+		"input_tokens":                &c.usage.InputTokens,
+		"output_tokens":               &c.usage.OutputTokens,
+		"cache_creation_input_tokens": &c.usage.CacheCreationInputTokens,
+		"cache_read_input_tokens":     &c.usage.CacheReadInputTokens,
+	} {
+		if value, ok := usage[key].(float64); ok {
+			*target = int(value)
+		}
+	}
+}
+
+func (c *sseCollector) consume(line string) {
+	line = strings.TrimRight(line, "\r")
+	if !strings.HasPrefix(line, "data:") {
+		return
+	}
+
+	c.chunks = append(c.chunks, line)
+	jsonData := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+
+	// Parse as generic JSON first to capture usage data
+	var genericEvent map[string]interface{}
+	if err := json.Unmarshal([]byte(jsonData), &genericEvent); err != nil {
+		log.Printf("⚠️ Error unmarshalling streaming event: %v", err)
+		return
+	}
+
+	eventType, _ := genericEvent["type"].(string)
+
+	// Capture metadata from message_start event
+	if eventType == "message_start" {
+		if message, ok := genericEvent["message"].(map[string]interface{}); ok {
+			if id, ok := message["id"].(string); ok {
+				c.messageID = id
+			}
+			if modelName, ok := message["model"].(string); ok {
+				c.modelName = modelName
+			}
+			if reason, ok := message["stop_reason"].(string); ok {
+				c.stopReason = reason
+			}
+			// The input and cache token counts are only reported here;
+			// message_delta carries the running output count.
+			c.mergeUsage(message["usage"])
+		}
+	}
+
+	if eventType == "message_delta" {
+		// Usage is at top level for message_delta events
+		c.mergeUsage(genericEvent["usage"])
+
+		// message_start always reports a null stop_reason; the real one arrives
+		// with the final message_delta.
+		if delta, ok := genericEvent["delta"].(map[string]interface{}); ok {
+			if reason, ok := delta["stop_reason"].(string); ok {
+				c.stopReason = reason
+			}
+		}
+	}
+
+	// Parse as structured event for content processing
+	var event model.StreamingEvent
+	if err := json.Unmarshal([]byte(jsonData), &event); err != nil {
+		// Skip if structured parsing fails, but we already got the usage data above
+		return
+	}
+
+	switch event.Type {
+	case "content_block_delta":
+		if event.Delta != nil {
+			if event.Delta.Type == "text_delta" {
+				c.text.WriteString(event.Delta.Text)
+			} else if event.Delta.Type == "input_json_delta" {
+				if event.Index != nil && *event.Index < len(c.toolCalls) {
+					c.toolCalls[*event.Index].Input = append(c.toolCalls[*event.Index].Input, event.Delta.Input...)
+				}
+			}
+		}
+	case "content_block_start":
+		if event.ContentBlock != nil && event.ContentBlock.Type == "tool_use" {
+			c.toolCalls = append(c.toolCalls, *event.ContentBlock)
+		}
 	}
 }
 
